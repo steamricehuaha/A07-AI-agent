@@ -10,6 +10,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 import com.example.prism.ThreatLevel
 import com.example.prism.data.UrlKeys
+import com.example.prism.net.ApiClient
 import com.example.prism.scan.AutoProtectionPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +73,7 @@ class PhishingDetectionService : AccessibilityService() {
     private var shield: ThreatShieldController? = null
 
     private var lastWindowScanAt = 0L
+    private var lastWakeAt = 0L
     private var autoBackPendingForUrl: String? = null
     private var autoBackDoneForUrl: String? = null
 
@@ -144,6 +146,9 @@ class PhishingDetectionService : AccessibilityService() {
         if (!shieldSettings.monitorAllApps && !MonitoredApps.isMonitored(sourcePackage)) return
         // Screen monitoring is Auto-Protection: Plus plan + the switch on + signed in. Otherwise do nothing.
         if (coordinator?.isArmed() != true) return
+        // Wake the free online server as soon as a watched app (WhatsApp, LINE, a browser) comes to the front,
+        // so Google can answer quickly when a link is tapped. A sleeping server takes up to a minute to start.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) wakeServerIfIdle()
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> handleClick(event, sourcePackage)
@@ -158,6 +163,13 @@ class PhishingDetectionService : AccessibilityService() {
 
             else -> Unit
         }
+    }
+
+    private fun wakeServerIfIdle() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastWakeAt != 0L && now - lastWakeAt < AutoProtectionPolicy.WAKE_INTERVAL_MS) return
+        lastWakeAt = now
+        serviceScope.launch(Dispatchers.IO) { ApiClient.wakeUp() }
     }
 
     /** A tap: check the link(s) on what was tapped. */

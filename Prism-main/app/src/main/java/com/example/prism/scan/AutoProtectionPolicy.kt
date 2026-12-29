@@ -38,14 +38,32 @@ object AutoProtectionPolicy {
      * Verdict for a link the user opened, decided by Google Web Risk (plus the user's own lists).
      *  - on the user's block list, or listed by Google -> DANGER (block screen)
      *  - on the user's trust list, or Google lists nothing -> SAFE
-     *  - Google could not answer ([googleListed] = null) -> null: show "could not check", never a false alarm
-     * The on-device rules and ML do not raise alarms here.
+     *  - Google could not answer ([googleListed] = null, e.g. the free server was still waking up):
+     *    Prism's own check on the phone ([localLevel]) decides, so a dangerous link is never let through
+     *    in silence. If that check finds nothing -> null: show "could not check" (never "looks safe").
+     * Only links the user opened get here, so ordinary chat text never raises an alarm.
      */
-    fun openedLinkLevel(blocked: Boolean, trusted: Boolean, googleListed: Boolean?): ThreatLevel? = when {
+    fun openedLinkLevel(
+        blocked: Boolean,
+        trusted: Boolean,
+        googleListed: Boolean?,
+        localLevel: ThreatLevel? = null
+    ): ThreatLevel? = when {
         blocked -> ThreatLevel.DANGER
         trusted -> ThreatLevel.SAFE
         googleListed == true -> ThreatLevel.DANGER
         googleListed == false -> ThreatLevel.SAFE
+        localLevel != null && localLevel != ThreatLevel.SAFE -> localLevel
         else -> null
     }
+
+    /**
+     * How long the screen monitor waits for Google on a tapped link. Short on purpose: the page is already
+     * opening, so a late answer is useless. Under 8 s, ApiClient does not stretch it to wait for a sleeping
+     * server; the server is woken earlier instead, when a watched app comes to the front ([WAKE_INTERVAL_MS]).
+     */
+    const val OPENED_LINK_GOOGLE_TIMEOUT_MS = 7_000
+
+    /** Wake the server when a watched app comes to the front, at most this often, so it is ready before a tap. */
+    const val WAKE_INTERVAL_MS = 5 * 60_000L
 }

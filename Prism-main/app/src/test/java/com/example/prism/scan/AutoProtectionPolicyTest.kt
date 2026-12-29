@@ -42,4 +42,15 @@ class AutoProtectionPolicyTest {
         assertEquals("block list beats all", ThreatLevel.DANGER, AutoProtectionPolicy.openedLinkLevel(true, true, false))
         assertEquals("trusted", ThreatLevel.SAFE, AutoProtectionPolicy.openedLinkLevel(false, true, null))
     }
+
+    @Test fun whenGoogleCannotAnswerTheTappedLinkFallsBackToPrismsOwnCheck() {
+        assertEquals("server asleep, phone says dangerous: still blocked", ThreatLevel.DANGER,
+            AutoProtectionPolicy.openedLinkLevel(false, false, googleListed = null, localLevel = ThreatLevel.DANGER))
+        assertEquals(ThreatLevel.WARNING,
+            AutoProtectionPolicy.openedLinkLevel(false, false, null, localLevel = ThreatLevel.WARNING))
+        assertNull("phone finds nothing: 'could not check', never 'looks safe'",
+            AutoProtectionPolicy.openedLinkLevel(false, false, null, localLevel = ThreatLevel.SAFE))
+        assertEquals("Google answered: Google wins over the phone", ThreatLevel.SAFE,
+            AutoProtectionPolicy.openedLinkLevel(false, false, googleListed = false, localLevel = ThreatLevel.DANGER))
+    }
 }
