@@ -1,5 +1,7 @@
 package com.example.prism.scan
 
+import com.example.prism.ThreatLevel
+
 /**
  * When does the screen monitor use the Google link check?
  *
@@ -24,4 +26,26 @@ object AutoProtectionPolicy {
      * (A tapped link's cacheability comes from CombinedScan: cached only if Google answered.)
      */
     fun passiveResultCacheable(armed: Boolean, interactive: Boolean): Boolean = !(armed && !interactive)
+
+    /**
+     * Should the screen monitor read the whole window of this app, without a tap?
+     * Only for browsers, and there only the address bar (the page the user opened). Chats (WhatsApp, LINE...)
+     * are never read passively: their messages produced false alarms. A link in a chat is checked when tapped.
+     */
+    fun watchWindow(isBrowser: Boolean): Boolean = isBrowser
+
+    /**
+     * Verdict for a link the user opened, decided by Google Web Risk (plus the user's own lists).
+     *  - on the user's block list, or listed by Google -> DANGER (block screen)
+     *  - on the user's trust list, or Google lists nothing -> SAFE
+     *  - Google could not answer ([googleListed] = null) -> null: show "could not check", never a false alarm
+     * The on-device rules and ML do not raise alarms here.
+     */
+    fun openedLinkLevel(blocked: Boolean, trusted: Boolean, googleListed: Boolean?): ThreatLevel? = when {
+        blocked -> ThreatLevel.DANGER
+        trusted -> ThreatLevel.SAFE
+        googleListed == true -> ThreatLevel.DANGER
+        googleListed == false -> ThreatLevel.SAFE
+        else -> null
+    }
 }

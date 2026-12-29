@@ -95,8 +95,8 @@ fun ScreenMonitoringCard(
                 Text(
                     text = when {
                         red -> "Turn this on first to use Auto-Protection"
-                        enabled -> "Watching LINE, WhatsApp & browsers"
-                        else -> "Turn on to detect links automatically"
+                        enabled -> "Checks links you tap in LINE, WhatsApp & browsers"
+                        else -> "Turn on to check links when you tap them"
                     },
                     fontSize = 12.sp,
                     color = when {

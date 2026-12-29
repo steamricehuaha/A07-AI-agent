@@ -9,6 +9,8 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 import com.example.prism.ThreatLevel
+import com.example.prism.data.UrlKeys
+import com.example.prism.scan.AutoProtectionPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,14 +21,16 @@ import kotlinx.coroutines.withContext
 /**
  * Prism Screen Shield - the accessibility layer of the merged app.
  *
- * Screen URLs are handed to [ScreenScanCoordinator], which runs the **same** pipeline as Manual
+ * Only links the user opens are checked: a tap on a link (chats are never read without a tap), or the
+ * page in a browser address bar. Google Web Risk decides (see [ScreenScanCoordinator]), so ordinary chat
+ * messages never raise alarms. The link still runs through the same pipeline as Manual
  * Scan (blacklist -> whitelist -> encrypted cache -> heuristics + ML, then saves to Room). So a
  * link caught on screen shows up in History, moves the dashboard counters, and respects the same
  * trust/block lists.
  *
  * Decisions:
  *  - DANGER  -> full-screen blocking shield; a tap also cancels the navigation.
- *  - WARNING -> caution shield in a browser, quiet toast in a chat until the link is tapped.
+ *  - Google could not answer -> a short "could not check" toast, never a guess.
  *  - SAFE    -> one toast per domain per 10 minutes, nothing else.
  *  - "I trust this site" writes the host to the encrypted whitelist through the repository.
  *
@@ -128,9 +132,6 @@ class PhishingDetectionService : AccessibilityService() {
     // Event handling
     // ---------------------------------------------------------------------------------------
 
-    private fun isPlusMember(): Boolean =
-        getSharedPreferences("prism_prefs", MODE_PRIVATE).getString("prism_plan", null) == "PLUS"
-
     private fun handleEvent(event: AccessibilityEvent) {
         val sourcePackage = event.packageName?.toString() ?: return
 
@@ -141,8 +142,8 @@ class PhishingDetectionService : AccessibilityService() {
 
         val shieldSettings = settings ?: return
         if (!shieldSettings.monitorAllApps && !MonitoredApps.isMonitored(sourcePackage)) return
-        // Screen monitoring is part of Auto-Protection, a Plus feature: Free members only get manual scans
-        if (!isPlusMember()) return
+        // Screen monitoring is Auto-Protection: Plus plan + the switch on + signed in. Otherwise do nothing.
+        if (coordinator?.isArmed() != true) return
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> handleClick(event, sourcePackage)
@@ -151,48 +152,49 @@ class PhishingDetectionService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_FOCUSED -> scanCurrentWindow(sourcePackage)
+            AccessibilityEvent.TYPE_VIEW_FOCUSED ->
+                // Chats are never read without a tap (their messages caused false alarms); browsers: address bar only
+                if (AutoProtectionPolicy.watchWindow(MonitoredApps.isBrowser(sourcePackage))) scanAddressBar(sourcePackage)
 
             else -> Unit
         }
     }
 
+    /** A tap: check the link(s) on what was tapped. */
     private fun handleClick(event: AccessibilityEvent, sourcePackage: String) {
         val urls = UrlExtractor.aroundNode(event.source)
         if (urls.isEmpty()) return
-        val contextText = event.text?.joinToString(" ")?.takeIf { it.isNotBlank() }
         urls.take(MAX_CLICK_URLS).forEach { url ->
-            enqueueAnalysis(url, sourcePackage, contextText, interactive = true)
+            enqueueAnalysis(url, sourcePackage, tapped = true)
         }
     }
 
-    private fun scanCurrentWindow(sourcePackage: String) {
+    /** A browser: the page in the address bar is the link the user opened. */
+    private fun scanAddressBar(sourcePackage: String) {
         val now = SystemClock.uptimeMillis()
         if (now - lastWindowScanAt < WINDOW_SCAN_INTERVAL_MS) return
         lastWindowScanAt = now
 
         val root = rootInActiveWindow ?: return
-        val scan = UrlExtractor.scanWindow(root, addressBarOnly = MonitoredApps.isBrowser(sourcePackage))
-        if (scan.urls.isEmpty()) return
-
+        val scan = UrlExtractor.scanWindow(root, addressBarOnly = true)
         scan.urls.take(MAX_URLS_PER_WINDOW).forEach { url ->
-            enqueueAnalysis(url, sourcePackage, scan.contextText, interactive = false)
+            enqueueAnalysis(url, sourcePackage, tapped = false)
         }
     }
 
     private fun enqueueAnalysis(
         url: String,
         sourcePackage: String,
-        contextText: String?,
-        interactive: Boolean
+        tapped: Boolean
     ) {
+        val interactive = true   // every link checked here was opened by the user (see AutoProtectionPolicy)
         val cacheKey = UrlTextParser.cacheKey(url)
         if (cacheKey.length < 5) return
 
         val now = SystemClock.elapsedRealtime()
         synchronized(recentUrls) {
             val lastSeen = recentUrls[cacheKey]
-            if (!interactive && lastSeen != null && now - lastSeen < URL_DEDUPE_TTL_MS) return
+            if (!tapped && lastSeen != null && now - lastSeen < URL_DEDUPE_TTL_MS) return
             recentUrls[cacheKey] = now
             if (recentUrls.size > RECENT_URL_CAPACITY) {
                 recentUrls.keys.firstOrNull()?.let(recentUrls::remove)
@@ -201,9 +203,10 @@ class PhishingDetectionService : AccessibilityService() {
 
         val scanCoordinator = coordinator ?: return
         serviceScope.launch {
-            val verdict = runCatching { scanCoordinator.scan(url, interactive) }.getOrNull() ?: return@launch
+            val verdict = runCatching { scanCoordinator.scan(url) }.getOrNull()
             withContext(Dispatchers.Main) {
-                onVerdict(verdict, sourcePackage, interactive)
+                if (verdict != null) onVerdict(verdict, sourcePackage, interactive)
+                else if (tapped) showUncheckedToast(url)
             }
         }
     }
@@ -340,6 +343,13 @@ class PhishingDetectionService : AccessibilityService() {
             "Prism: suspicious link in ${MonitoredApps.displayName(sourcePackage)} - check before tapping",
             Toast.LENGTH_SHORT
         ).show()
+    }
+
+    /** Google could not answer (offline, server waking up): say so instead of guessing. */
+    private fun showUncheckedToast(url: String) {
+        val domain = UrlKeys.host(url)?.let { UrlTextParser.registrableDomain(it) } ?: url
+        if (!reserveToastSlot(warningToastAt, "unchecked:$domain")) return
+        Toast.makeText(this, "Prism: could not check $domain with Google right now", Toast.LENGTH_SHORT).show()
     }
 
     /** True when this domain has not produced a toast recently, so we never spam the user. */
