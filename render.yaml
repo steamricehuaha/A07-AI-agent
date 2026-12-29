@@ -1,0 +1,30 @@
+# Render Blueprint: puts the Prism server online for free.
+# Render > New > Blueprint > pick this repository. It asks for the values marked "sync: false".
+services:
+  - type: web
+    name: a07-prism-server
+    runtime: node
+    plan: free
+    rootDir: prism-backend
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true          # Render makes a long random secret
+      - key: DATABASE_PATH
+        value: ./data/prism.db       # local copy only; the real data lives in Turso
+      - key: TURSO_DATABASE_URL      # libsql://....turso.io
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: WEB_RISK_API_KEY        # Google Cloud Web Risk key
+        sync: false
+      - key: ADMIN_EMAIL             # ready-made admin login for teachers
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
