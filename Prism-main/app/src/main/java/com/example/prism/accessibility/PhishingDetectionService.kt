@@ -22,17 +22,17 @@ import kotlinx.coroutines.withContext
 /**
  * Prism Screen Shield - the accessibility layer of the merged app.
  *
- * Only links the user opens are checked: a tap on a link (chats are never read without a tap), or the
- * page in a browser address bar. Google Web Risk decides (see [ScreenScanCoordinator]), so ordinary chat
- * messages never raise alarms. The link still runs through the same pipeline as Manual
- * Scan (blacklist -> whitelist -> encrypted cache -> heuristics + ML, then saves to Room). So a
- * link caught on screen shows up in History, moves the dashboard counters, and respects the same
- * trust/block lists.
+ * Only links the user TAPS are checked, and a warning appears only when the link is bad:
+ *  - Chats (WhatsApp, LINE, SMS): the links on screen are remembered silently, never checked or shown.
+ *    A tap is recognised when the app reports it, or when the screen that opens right after (a browser,
+ *    a small browser window, an in-app browser, a dialog) shows one of those links; see [TappedLinkMatcher].
+ *  - Browsers: the page in the address bar (the link that was opened).
+ * Prism decides ([ScreenScanCoordinator]): block/trust lists, on-device rules + ML, and Google Web Risk.
  *
  * Decisions:
  *  - DANGER  -> full-screen blocking shield; a tap also cancels the navigation.
- *  - Google could not answer -> a short "could not check" toast, never a guess.
- *  - SAFE    -> one toast per domain per 10 minutes, nothing else.
+ *  - WARNING -> caution shield.
+ *  - SAFE    -> nothing is shown.
  *  - "I trust this site" writes the host to the encrypted whitelist through the repository.
  *
  * Performance: events are throttled, tree walks are node-capped, analysis runs on
@@ -44,6 +44,8 @@ class PhishingDetectionService : AccessibilityService() {
         private const val TAG = "PrismShield"
 
         private const val WINDOW_SCAN_INTERVAL_MS = 350L
+        /** How long the screen opened by a tap is watched for its link to appear (pages load slowly). */
+        private const val OPENED_SCREEN_WINDOW_MS = 8_000L
 
         /**
          * A URL already handled from the screen is not re-analysed (and therefore not written to
@@ -73,6 +75,10 @@ class PhishingDetectionService : AccessibilityService() {
     private var shield: ThreatShieldController? = null
 
     private var lastWindowScanAt = 0L
+    private val matcher = TappedLinkMatcher()
+    /** The screen that opened after a chat link was visible (in-app browser, browser window, dialog). */
+    private var openedPackage: String? = null
+    private var openedUntil = 0L
     private var lastWakeAt = 0L
     private var autoBackPendingForUrl: String? = null
     private var autoBackDoneForUrl: String? = null
@@ -80,7 +86,6 @@ class PhishingDetectionService : AccessibilityService() {
     /** Insertion-ordered LRU of recently handled URLs. */
     private val recentUrls = LinkedHashMap<String, Long>(64, 0.75f, true)
     private val continuedUrls = HashSet<String>()
-    private val safeToastAt = HashMap<String, Long>()
     private val warningToastAt = HashMap<String, Long>()
 
     // ---------------------------------------------------------------------------------------
@@ -143,23 +148,35 @@ class PhishingDetectionService : AccessibilityService() {
         if (shield?.isShowing == true) return
 
         val shieldSettings = settings ?: return
-        if (!shieldSettings.monitorAllApps && !MonitoredApps.isMonitored(sourcePackage)) return
-        // Screen monitoring is Auto-Protection: Plus plan + the switch on + signed in. Otherwise do nothing.
-        if (coordinator?.isArmed() != true) return
-        // Wake the free online server as soon as a watched app (WhatsApp, LINE, a browser) comes to the front,
-        // so Google can answer quickly when a link is tapped. A sleeping server takes up to a minute to start.
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) wakeServerIfIdle()
+        val monitored = shieldSettings.monitorAllApps || MonitoredApps.isMonitored(sourcePackage)
+        val now = SystemClock.elapsedRealtime()
+        // An unlisted app matters only when it opens right after a chat link was on screen
+        // (a small browser window or another browser showing the tapped link).
+        if (!monitored && !matcher.hasRecent(now)) return
+        // Screen monitoring is a Plus feature (as in 2.0).
+        if (coordinator?.isActive() != true) return
+
+        val isBrowser = MonitoredApps.isBrowser(sourcePackage)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // Wake the free online server as soon as a watched app comes to the front, so Google can
+            // answer quickly when a link is tapped. A sleeping server takes up to a minute to start.
+            if (monitored) wakeServerIfIdle()
+            onScreenChanged(event, sourcePackage, isBrowser, monitored, now)
+            return
+        }
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> handleClick(event, sourcePackage)
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_FOCUSED ->
-                // Chats are never read without a tap (their messages caused false alarms); browsers: address bar only
-                if (AutoProtectionPolicy.watchWindow(MonitoredApps.isBrowser(sourcePackage))) scanAddressBar(sourcePackage)
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> when {
+                isBrowser -> scanAddressBar(sourcePackage)
+                // the screen that opened after a tap is still loading: its link may appear now
+                sourcePackage == openedPackage && now < openedUntil -> readOpenedScreen(now)
+                monitored -> rememberChatLinks(sourcePackage, now)
+            }
 
             else -> Unit
         }
@@ -172,24 +189,82 @@ class PhishingDetectionService : AccessibilityService() {
         serviceScope.launch(Dispatchers.IO) { ApiClient.wakeUp() }
     }
 
-    /** A tap: check the link(s) on what was tapped. */
+    /**
+     * A chat screen: remember the links on it, silently. Nothing is checked and nothing is shown for a
+     * link that is only visible: only a tap triggers a check (see [TappedLinkMatcher]).
+     */
+    private fun rememberChatLinks(sourcePackage: String, now: Long) {
+        if (now - lastWindowScanAt < WINDOW_SCAN_INTERVAL_MS) return
+        lastWindowScanAt = now
+        val scan = UrlExtractor.scanWindow(rootInActiveWindow ?: return)
+        matcher.record(scan.urls, sourcePackage, now)
+    }
+
+    /**
+     * A new screen came to the front. If a chat link was visible a moment ago and this screen is where a
+     * tapped link lands (another app, an in-app browser, or a dialog), find out which link was tapped.
+     */
+    private fun onScreenChanged(event: AccessibilityEvent, sourcePackage: String, isBrowser: Boolean, monitored: Boolean, now: Long) {
+        if (isBrowser) {
+            lastWindowScanAt = 0L
+            scanAddressBar(sourcePackage)   // a browser: the address bar is the link that was opened
+            return
+        }
+        val scan = UrlExtractor.scanWindow(rootInActiveWindow ?: return)
+        val className = event.className?.toString().orEmpty()
+        val chatPackage = matcher.lastChatPackage
+        val landingScreen = matcher.hasRecent(now) && (
+            sourcePackage != chatPackage ||
+                scan.hasWebView ||
+                className.contains("Dialog", ignoreCase = true) ||
+                className.contains("Browser", ignoreCase = true) ||
+                className.contains("WebView", ignoreCase = true)
+            )
+        if (landingScreen) {
+            openedPackage = sourcePackage
+            openedUntil = now + OPENED_SCREEN_WINDOW_MS
+            checkTappedLink(scan.urls, now, allowSingleFallback = true)
+        } else if (monitored) {
+            matcher.record(scan.urls, sourcePackage, now)
+        }
+    }
+
+    /** The screen that opened after a tap is still loading: look for the link again. */
+    private fun readOpenedScreen(now: Long) {
+        if (now - lastWindowScanAt < WINDOW_SCAN_INTERVAL_MS) return
+        lastWindowScanAt = now
+        val scan = UrlExtractor.scanWindow(rootInActiveWindow ?: return)
+        checkTappedLink(scan.urls, now, allowSingleFallback = false)
+    }
+
+    private fun checkTappedLink(openedUrls: List<String>, now: Long, allowSingleFallback: Boolean) {
+        val tapped = matcher.match(openedUrls, now, allowSingleFallback) ?: return
+        matcher.consume(tapped)
+        openedUntil = 0L
+        Log.i(TAG, "Tapped chat link: $tapped")
+        enqueueAnalysis(tapped, matcher.lastChatPackage ?: openedPackage ?: return, tapped = true)
+    }
+
+    /** A tap the app reported: check the link(s) on what was tapped. */
     private fun handleClick(event: AccessibilityEvent, sourcePackage: String) {
         val urls = UrlExtractor.aroundNode(event.source)
         if (urls.isEmpty()) return
         urls.take(MAX_CLICK_URLS).forEach { url ->
+            matcher.consume(url)
             enqueueAnalysis(url, sourcePackage, tapped = true)
         }
     }
 
     /** A browser: the page in the address bar is the link the user opened. */
     private fun scanAddressBar(sourcePackage: String) {
-        val now = SystemClock.uptimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (now - lastWindowScanAt < WINDOW_SCAN_INTERVAL_MS) return
         lastWindowScanAt = now
 
         val root = rootInActiveWindow ?: return
         val scan = UrlExtractor.scanWindow(root, addressBarOnly = true)
         scan.urls.take(MAX_URLS_PER_WINDOW).forEach { url ->
+            matcher.consume(url)
             enqueueAnalysis(url, sourcePackage, tapped = false)
         }
     }
@@ -231,7 +306,7 @@ class PhishingDetectionService : AccessibilityService() {
         Log.i(TAG, "Screen verdict ${verdict.level} (${verdict.score}): ${verdict.url}")
 
         when (verdict.level) {
-            ThreatLevel.SAFE -> showSafeToast(verdict)
+            ThreatLevel.SAFE -> Unit   // a good link: nothing is shown
 
             ThreatLevel.WARNING, ThreatLevel.DANGER -> {
                 val cacheKey = UrlTextParser.cacheKey(verdict.url)
@@ -339,12 +414,6 @@ class PhishingDetectionService : AccessibilityService() {
         autoBackPendingForUrl = null
         autoBackDoneForUrl = null
         if (!alreadyCancelled) performGlobalAction(GLOBAL_ACTION_BACK)
-    }
-
-    private fun showSafeToast(verdict: UrlVerdict) {
-        val domain = verdict.domain ?: verdict.host ?: return
-        if (!reserveToastSlot(safeToastAt, domain)) return
-        Toast.makeText(this, "Prism: $domain looks safe", Toast.LENGTH_SHORT).show()
     }
 
     private fun showWarningToast(verdict: UrlVerdict, sourcePackage: String) {

@@ -12,7 +12,6 @@ import com.example.prism.net.ApiClient
 import com.example.prism.net.WebRiskResult
 import com.example.prism.scan.AutoProtectionPolicy
 import com.example.prism.scan.CombinedScan
-import com.example.prism.scan.GoogleStatus
 import com.example.prism.scan.ManualScanAnalyzer
 import com.example.prism.scan.PhoneNumbers
 import com.example.prism.scan.UrlMlModel
@@ -24,10 +23,9 @@ import kotlinx.coroutines.withContext
 /**
  * Bridge between the accessibility service and the app's existing detection stack.
  *
- * Only links the user opens are checked (a tap in a chat, or the page in a browser address bar).
- * Google Web Risk decides, with the user's block and trust lists. The link still goes through the
- * Manual Scan pipeline (`blacklist -> whitelist -> cache -> rules + ML + Google -> save to Room`), so it
- * appears in History and updates the dashboard counters, but the on-device rules never raise an alarm here.
+ * Only links the user taps are checked (see [TappedLinkMatcher]); they go through the same pipeline as
+ * Manual Scan on Plus (`blacklist -> whitelist -> cache -> rules + ML + Google -> save to Room`), so they
+ * appear in History and update the dashboard counters.
  */
 class ScreenScanCoordinator(private val context: Context) {
 
@@ -42,34 +40,29 @@ class ScreenScanCoordinator(private val context: Context) {
     @Volatile
     private var ready = false
 
-    /** Auto-Protection is on for this user (Plus plan + the switch + signed in). The screen monitor does nothing otherwise. */
-    fun isArmed(): Boolean {
+    /** The screen monitor works for Plus members (as in 2.0). It only ever checks links the user taps. */
+    fun isActive(): Boolean {
         val prefs = context.getSharedPreferences("prism_prefs", Context.MODE_PRIVATE)
-        return AutoProtectionPolicy.armed(
-            prefs.getString("prism_plan", null),
-            prefs.getBoolean("prism_auto_protection", false),
-            prefs.getString("prism_token", null) != null
-        )
+        return prefs.getString("prism_plan", null) == "PLUS"
     }
 
     /**
-     * Checks a link the user opened (tapped in a chat, or the page in a browser's address bar).
-     * Google Web Risk decides, together with the user's block and trust lists; see
-     * [AutoProtectionPolicy.openedLinkLevel]. The on-device rules and ML still run so History has the
-     * full analysis, but they never raise an alarm on their own: that produced false alarms on chat text.
-     *
-     * If Google cannot answer in time (offline, the free server still waking up), Prism's own check of this
-     * tapped link decides instead, so a dangerous link is never let through in silence.
-     * Returns null only when Google could not answer and Prism's own check found nothing: "could not check".
+     * Checks a link the user tapped (in a chat, or opened in a browser). **Prism decides**, exactly like a
+     * Manual Scan on Plus: the user's block/trust lists, the on-device rules + ML, and Google Web Risk.
+     * Google has priority when it answers; if it cannot answer in time (offline, the free server still
+     * waking up), the on-device check decides, so a dangerous link is never let through in silence.
+     * See [CombinedScan.merge]. Returns null only if the check itself crashed.
      */
     suspend fun scan(rawUrl: String): UrlVerdict? {
         val prefs = context.getSharedPreferences("prism_prefs", Context.MODE_PRIVATE)
-        val token = prefs.getString("prism_token", null) ?: return null
-        val google: suspend (String) -> WebRiskResult =
-            { links -> withContext(Dispatchers.IO) { ApiClient.webRiskCheck(token, links, GOOGLE_TIMEOUT_MS) } }
+        val token = prefs.getString("prism_token", null)
+        val google: suspend (String) -> WebRiskResult = { links ->
+            if (token == null) throw IllegalStateException("signed out")
+            withContext(Dispatchers.IO) { ApiClient.webRiskCheck(token, links, GOOGLE_TIMEOUT_MS) }
+        }
 
         ensureReady()
-        val repo = repository ?: return googleOnly(rawUrl, google)
+        val repo = repository ?: return withoutDatabase(rawUrl, google)
 
         val result = runCatching {
             withContext(Dispatchers.IO) {
@@ -79,7 +72,7 @@ class ScreenScanCoordinator(private val context: Context) {
                     val outcome = manual.copy(
                         reasons = manual.reasons + ScanReason(
                             rule = "screen_scan",
-                            detail = "Checked when you opened the link",
+                            detail = "Checked when you tapped the link",
                             points = 0,
                             severity = "low"
                         ),
@@ -88,68 +81,63 @@ class ScreenScanCoordinator(private val context: Context) {
                     CombinedScan.run(outcome, google)
                 }
             }
-        }.onFailure { Log.w(TAG, "Screen scan failed, asking Google only", it) }
-            .getOrNull() ?: return googleOnly(rawUrl, google)
+        }.onFailure { Log.w(TAG, "Screen scan failed, using the quick check", it) }
+            .getOrNull() ?: return withoutDatabase(rawUrl, google)
 
         val outcome = result.outcome
-        val listedReason = outcome.reasons.firstOrNull { it.rule == "web_risk" }
-        val googleListed: Boolean? = when {
-            listedReason != null -> true
-            result.source == ScanSource.FRESH ->
-                if (outcome.googleStatus == GoogleStatus.CHECKED) false else null
-            // a cached result may come from a scan without Google: ask Google now
-            result.source == ScanSource.CACHE -> runCatching { google(rawUrl).isDangerous }.getOrNull()
-            else -> null   // block / trust list: decided below without Google
+        val shown = outcome.reasons
+            .filter { it.points > 0 && it.rule !in HIDDEN_RULES }
+            .sortedByDescending { it.points }
+        val googleReason = shown.firstOrNull { it.rule == "web_risk" }
+        val reason = when (result.source) {
+            ScanSource.BLACKLIST -> "You blocked this site"
+            ScanSource.WHITELIST -> "You trust this site"
+            else -> googleReason?.detail ?: shown.firstOrNull()?.detail ?: "No threats detected"
         }
-        val blocked = result.source == ScanSource.BLACKLIST
-        val trusted = result.source == ScanSource.WHITELIST
-        val level = AutoProtectionPolicy.openedLinkLevel(
-            blocked = blocked,
-            trusted = trusted,
-            googleListed = googleListed,
-            localLevel = outcome.threat
-        ) ?: return null
-        val decidedByPhone = !blocked && !trusted && googleListed == null
-
-        val reason = when {
-            blocked -> "You blocked this site"
-            trusted -> "You trust this site"
-            listedReason != null -> listedReason.detail
-            googleListed == true -> "Google lists this site as dangerous"
-            decidedByPhone -> outcome.reasons
-                .filter { it.points > 0 && it.rule != "screen_scan" && it.rule != "from_cache" }
-                .maxByOrNull { it.points }?.detail
-                ?.let { "$it (Google could not be reached in time: Prism's own check)" }
-                ?: "Prism's own check flagged this link (Google could not be reached in time)"
-            else -> "Not on Google's list of dangerous sites"
-        }
-        return verdict(rawUrl, level, reason, if (decidedByPhone) "Prism check" else "Google Web Risk", when (result.source) {
-            ScanSource.WHITELIST -> VerdictSource.WHITELIST
-            ScanSource.BLACKLIST -> VerdictSource.BLACKLIST
-            ScanSource.CACHE -> VerdictSource.CACHE
-            ScanSource.FRESH -> VerdictSource.LOCAL
-        })
+        return verdict(
+            rawUrl, outcome.threat, reason,
+            signals = shown.take(4).map { RiskSignal(it.rule, it.points, it.detail) },
+            source = when (result.source) {
+                ScanSource.WHITELIST -> VerdictSource.WHITELIST
+                ScanSource.BLACKLIST -> VerdictSource.BLACKLIST
+                ScanSource.CACHE -> VerdictSource.CACHE
+                ScanSource.FRESH -> VerdictSource.LOCAL
+            }
+        )
     }
 
-    /** The database could not be opened: still let Google decide. */
-    private suspend fun googleOnly(rawUrl: String, google: suspend (String) -> WebRiskResult): UrlVerdict? {
+    /** The encrypted database could not be opened: Google, then the quick on-device check. */
+    private suspend fun withoutDatabase(rawUrl: String, google: suspend (String) -> WebRiskResult): UrlVerdict {
         val listed = runCatching { google(rawUrl).isDangerous }.getOrNull()
-        val level = AutoProtectionPolicy.openedLinkLevel(false, false, listed) ?: return null
-        val reason = if (listed == true) "Google lists this site as dangerous" else "Not on Google's list of dangerous sites"
-        return verdict(rawUrl, level, reason, "Google Web Risk", VerdictSource.LOCAL)
+        if (listed == true) {
+            val reason = "Google lists this site as dangerous"
+            return verdict(rawUrl, ThreatLevel.DANGER, reason, listOf(RiskSignal("web_risk", 100, reason)), VerdictSource.LOCAL)
+        }
+        val local = UrlHeuristics.analyze(rawUrl)
+        return verdict(rawUrl, local.level, local.summary, local.signals, VerdictSource.LOCAL)
     }
 
-    private fun verdict(rawUrl: String, level: ThreatLevel, reason: String, by: String, source: VerdictSource): UrlVerdict {
+    private fun verdict(
+        rawUrl: String,
+        level: ThreatLevel,
+        reason: String,
+        signals: List<RiskSignal>,
+        source: VerdictSource
+    ): UrlVerdict {
         val host = UrlKeys.host(rawUrl)
-        val flagged = level != ThreatLevel.SAFE
+        val points = signals.sumOf { it.weight }
         return UrlVerdict(
             url = rawUrl,
             host = host,
             domain = host?.let { UrlTextParser.registrableDomain(it) },
             level = level,
-            score = when (level) { ThreatLevel.DANGER -> 100; ThreatLevel.WARNING -> 60; ThreatLevel.SAFE -> 0 },
+            score = when (level) {
+                ThreatLevel.DANGER -> points.coerceIn(80, 100)
+                ThreatLevel.WARNING -> points.coerceIn(45, 79)
+                ThreatLevel.SAFE -> points.coerceIn(0, 20)
+            },
             reason = reason,
-            signals = if (flagged) listOf(RiskSignal(by, 100, reason)) else emptyList(),
+            signals = if (level == ThreatLevel.SAFE) emptyList() else signals,
             source = source
         )
     }
@@ -199,5 +187,7 @@ class ScreenScanCoordinator(private val context: Context) {
     private companion object {
         const val TAG = "PrismShield"
         const val GOOGLE_TIMEOUT_MS = AutoProtectionPolicy.OPENED_LINK_GOOGLE_TIMEOUT_MS
+        /** Bookkeeping reasons that are not findings. */
+        val HIDDEN_RULES = setOf("screen_scan", "from_cache", "no_issues")
     }
 }

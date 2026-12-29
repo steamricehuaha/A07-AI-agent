@@ -26,7 +26,9 @@ object UrlExtractor {
 
     data class WindowScan(
         val urls: List<String>,
-        val contextText: String?
+        val contextText: String?,
+        /** The screen shows a web page (an in-app browser, e.g. WhatsApp's own). */
+        val hasWebView: Boolean = false
     )
 
     private data class NodeDepth(val node: AccessibilityNodeInfo, val depth: Int)
@@ -50,10 +52,12 @@ object UrlExtractor {
         val queue = ArrayDeque<NodeDepth>()
         queue.add(NodeDepth(root, 0))
         var visited = 0
+        var hasWebView = false
 
         while (queue.isNotEmpty() && visited < MAX_NODES && urls.size < MAX_URLS) {
             val (node, depth) = queue.removeFirst()
             visited++
+            if (!hasWebView && node.className?.toString()?.contains("WebView") == true) hasWebView = true
 
             val inspectable = !addressBarOnly || isAddressBar(node)
             val text = node.text?.toString()?.trim()
@@ -78,7 +82,7 @@ object UrlExtractor {
             }
         }
 
-        return WindowScan(urls.toList(), contextText)
+        return WindowScan(urls.toList(), contextText, hasWebView)
     }
 
     private fun isAddressBar(node: AccessibilityNodeInfo): Boolean {
