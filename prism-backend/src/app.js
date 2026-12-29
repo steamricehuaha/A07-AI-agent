@@ -21,7 +21,8 @@ export function createApp(db, { linkChecker, makeDetector, envFile } = {}) {
   // The Google key can be changed from the admin screen while the server runs, so ask for it per request.
   const google = createGoogleLink(db, { linkChecker, envFile, ...(makeDetector ? { makeDetector } : {}) });
 
-  app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+  // version: the deployed git commit on Render (RENDER_GIT_COMMIT), so it is easy to see which code is live
+  app.get('/health', (_req, res) => res.json({ status: 'ok', ...(process.env.RENDER_GIT_COMMIT ? { version: process.env.RENDER_GIT_COMMIT.slice(0, 7) } : {}) }));
 
   const authLimiter = rateLimit({
     windowMs: 15 * 60_000,

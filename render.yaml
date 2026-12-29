@@ -5,6 +5,7 @@ services:
     name: a07-prism-server
     runtime: node
     plan: free
+    autoDeploy: true             # redeploy on every push to main
     rootDir: prism-backend
     buildCommand: npm ci
     startCommand: npm start
