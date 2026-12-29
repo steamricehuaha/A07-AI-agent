@@ -46,3 +46,11 @@ test('rows come back without libsql metadata', () => {
   const row = db.prepare('SELECT email FROM users LIMIT 1').get();
   assert.deepEqual(Object.keys(row), ['email']);
 });
+
+test('rows come back with lowercase column names, even when the database reports capitals', () => {
+  const db = openDb(':memory:');
+  db.exec('CREATE TABLE caps (ID TEXT, Plan TEXT)');
+  db.prepare("INSERT INTO caps VALUES ('a', 'PLUS')").run();
+  assert.deepEqual(db.prepare('SELECT * FROM caps').get(), { id: 'a', plan: 'PLUS' });
+  assert.deepEqual(db.prepare('SELECT * FROM caps').all(), [{ id: 'a', plan: 'PLUS' }]);
+});

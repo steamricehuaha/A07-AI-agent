@@ -6,13 +6,16 @@ import { randomUUID } from 'node:crypto';
 /**
  * libsql adds a "_metadata" field to every row; the routes expect plain rows (like node:sqlite gave),
  * so it is removed here, once, for every query.
+ * Turso can also report a column name in capitals (it returned "PLAN" for the `plan` column), so every
+ * name is made lowercase: all columns and aliases in this server are lowercase snake_case.
  */
 function plainRow(row) {
-  if (row && typeof row === 'object' && '_metadata' in row) {
-    const { _metadata, ...rest } = row;
-    return rest;
+  if (!row || typeof row !== 'object') return row;
+  const out = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (key !== '_metadata') out[key.toLowerCase()] = value;
   }
-  return row;
+  return out;
 }
 
 function wrap(raw) {
