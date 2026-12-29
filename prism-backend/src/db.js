@@ -34,15 +34,14 @@ function wrap(raw) {
 /**
  * Opens the database.
  *  - Local file or ':memory:' (development and tests).
- *  - With [syncUrl] + [authToken] (Turso, used online): an "embedded replica". The local file is a copy
- *    that starts empty after every restart of the host and is filled from Turso; every write goes to
- *    Turso first, so accounts and history are kept even when the host wipes its disk.
+ *  - With [syncUrl] + [authToken] (Turso, used online): every query goes straight to Turso, so accounts
+ *    and history are kept even though the host wipes its disk, and a read always sees the last write.
+ *    (A local "embedded replica" was tried first: it read back stale rows right after an update.)
  */
 export function openDb(path, { syncUrl = '', authToken = '' } = {}) {
-  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const remote = Boolean(syncUrl);
-  const db = wrap(remote ? new Database(path, { syncUrl, authToken }) : new Database(path));
-  if (remote) db.sync();   // pull the saved data from Turso before anything reads it
+  if (!remote && path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+  const db = wrap(remote ? new Database(syncUrl, { authToken }) : new Database(path));
   db.exec(`
     ${remote ? '' : 'PRAGMA journal_mode = WAL;'}
     PRAGMA foreign_keys = ON;
