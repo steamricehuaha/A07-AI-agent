@@ -1,5 +1,10 @@
 const isProd = process.env.NODE_ENV === 'production';
 
+/** A pasted URL or token without surrounding quotes and without any spaces or line breaks. */
+export function cleanSecret(value) {
+  return (value || '').trim().replace(/^["']|["']$/g, '').replace(/\s+/g, '');
+}
+
 if (isProd && (!process.env.JWT_SECRET || process.env.JWT_SECRET === 'change-me')) {
   throw new Error('JWT_SECRET must be set to a strong random value in production');
 }
@@ -12,8 +17,9 @@ export const config = {
   // Google Cloud Web Risk link check (POST /api/scans/webrisk). Without a key that route answers 503.
   webRiskApiKey: process.env.WEB_RISK_API_KEY || '',
   // Online (Render): accounts and history are kept in Turso. Leave empty to use only the local file.
-  tursoUrl: process.env.TURSO_DATABASE_URL || '',
-  tursoToken: process.env.TURSO_AUTH_TOKEN || '',
+  // Pasted values often carry spaces, line breaks or quotes, which crash the database library.
+  tursoUrl: cleanSecret(process.env.TURSO_DATABASE_URL),
+  tursoToken: cleanSecret(process.env.TURSO_AUTH_TOKEN),
   // Ready-made admin account, created or reset at every start (see ensureAdmin in db.js)
   adminEmail: process.env.ADMIN_EMAIL || '',
   adminPassword: process.env.ADMIN_PASSWORD || '',
