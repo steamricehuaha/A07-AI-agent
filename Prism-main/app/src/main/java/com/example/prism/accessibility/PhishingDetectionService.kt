@@ -225,8 +225,20 @@ class PhishingDetectionService : AccessibilityService() {
             openedUntil = now + OPENED_SCREEN_WINDOW_MS
             checkTappedLink(scan.urls, now, allowSingleFallback = true)
         } else if (monitored) {
+            // Back in the chat: the next tap is a new visit, so it must be checked (and warned) again,
+            // even for a link that was already checked or that the user chose to continue to.
+            forgetHandledLinks()
             matcher.record(scan.urls, sourcePackage, now)
         }
+    }
+
+    /**
+     * The repeat guards only stop a page that stays open from popping up again and again. Once the
+     * user is back in a chat they are cleared, so every tap on a dangerous link warns again.
+     */
+    private fun forgetHandledLinks() {
+        synchronized(recentUrls) { recentUrls.clear() }
+        synchronized(continuedUrls) { continuedUrls.clear() }
     }
 
     /** The screen that opened after a tap is still loading: look for the link again. */
@@ -410,6 +422,7 @@ class PhishingDetectionService : AccessibilityService() {
     }
 
     private fun leavePage(url: String) {
+        forgetHandledLinks()   // the user left the page: tapping the link again warns again
         val alreadyCancelled = autoBackDoneForUrl == url
         autoBackPendingForUrl = null
         autoBackDoneForUrl = null
